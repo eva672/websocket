@@ -1,19 +1,21 @@
 package main
 
 import (
-	"bufio"
+	"context"
 	"embed"
 	"fmt"
 	"log"
-	"net"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/getlantern/systray"
 	"gopkg.in/natefinch/lumberjack.v2"
+	"nhooyr.io/websocket"
+	"nhooyr.io/websocket/wsjson"
 )
 
 //go:embed assets/*
@@ -22,7 +24,6 @@ var embeddedFiles embed.FS
 var (
 	statusItem, connectionItem, pauseItem, updateItem, restartItem, versionItem *systray.MenuItem
 	enabledIcon, disabledIcon                                                   []byte
-	isMonitoringUpdate                                                          bool
 )
 
 // Version is set at build time via ldflags
@@ -59,6 +60,28 @@ func init() {
 		MaxAge:     30,
 		Compress:   true,
 	})
+}
+
+// WebSocket client state
+var (
+	wsConn   *websocket.Conn
+	wsConnMu sync.Mutex
+)
+
+// Server → client message
+type wsServerMessage struct {
+	Type         string `json:"type"`
+	Status       string `json:"status,omitempty"`
+	Connection   string `json:"connection,omitempty"`
+	VersionState string `json:"version_state,omitempty"`
+	Version      string `json:"version,omitempty"`
+	UpdateState  string `json:"update_state,omitempty"`
+	Info         string `json:"info,omitempty"`
+}
+
+// Client → server message
+type wsClientMessage struct {
+	Action string `json:"action"`
 }
 
 // Main entry point
@@ -107,23 +130,56 @@ func onReady() {
 	systray.AddSeparator()
 	versionItem = systray.AddMenuItem("v---", "The version state of the wazuhbsetup")
 	versionItem.Disable() // Initially disabled
-	
 
-	// Start background status update
-	go monitorStatus()
+	// Start the WebSocket connection loop
+	go startWebSocketLoop()
 
 	// Handle menu item clicks
 	go handleMenuActions(quitItem)
 }
 
-// monitorStatus continuously fetches and updates the agent status
-func monitorStatus() {
-	go func() {
-		for {
-			status, connection := fetchStatus()
+func startWebSocketLoop() {
+	for {
+		ctx := context.Background()
+		c, _, err := websocket.Dial(ctx, "ws://localhost:50506/ws", nil)
+		if err != nil {
+			log.Printf("WebSocket dial failed: %v", err)
+			setDisconnectedUI()
+			time.Sleep(3 * time.Second)
+			continue
+		}
 
-			// Update status menu item
-			if status == "Active" {
+		wsConnMu.Lock()
+		wsConn = c
+		wsConnMu.Unlock()
+
+		log.Println("WebSocket connected")
+		if err := readLoop(ctx, c); err != nil {
+			log.Printf("WebSocket read loop ended: %v", err)
+		}
+
+		wsConnMu.Lock()
+		if wsConn != nil {
+			_ = wsConn.Close(websocket.StatusNormalClosure, "reconnect")
+		}
+		wsConn = nil
+		wsConnMu.Unlock()
+
+		setDisconnectedUI()
+		time.Sleep(2 * time.Second)
+	}
+}
+
+func readLoop(ctx context.Context, c *websocket.Conn) error {
+	for {
+		var msg wsServerMessage
+		if err := wsjson.Read(ctx, c, &msg); err != nil {
+			return err
+		}
+		log.Printf("WS recv: %+v", msg)
+		switch msg.Type {
+		case "status":
+			if msg.Status == "Active" {
 				statusItem.SetTitle("Agent: Active")
 				statusItem.SetIcon(enabledIcon)
 			} else {
@@ -131,8 +187,7 @@ func monitorStatus() {
 				statusItem.SetIcon(disabledIcon)
 			}
 
-			// Update connection menu item
-			if connection == "Connected" {
+			if msg.Connection == "Connected" {
 				connectionItem.SetTitle("Connection: Connected")
 				connectionItem.SetIcon(enabledIcon)
 			} else {
@@ -140,126 +195,49 @@ func monitorStatus() {
 				connectionItem.SetIcon(disabledIcon)
 			}
 
-			if versionItem.String() == "v---" || versionItem.String() == "Version: Unknown" || versionItem.String() == "vUnknown" {
-				checkVersionAfterUpdate()
+		case "version":
+			// version string already includes the leading 'v'
+			if msg.Version != "" {
+				versionItem.SetTitle(msg.Version)
+				versionItem.Disable()
+			}
+			if strings.HasPrefix(msg.VersionState, "Up to date") || msg.VersionState == "Up to date" {
+				updateItem.SetTitle("Up to date")
+				updateItem.Disable()
+			} else if strings.HasPrefix(msg.VersionState, "Outdated") || msg.VersionState == "Outdated" {
+				updateItem.SetTitle("Update")
+				updateItem.Enable()
+			} else {
+				updateItem.SetTitle("---")
+				updateItem.Disable()
 			}
 
-			time.Sleep(5 * time.Second)
+		case "update":
+			if msg.UpdateState == "Progressing" {
+				updateItem.SetTitle("Updating...")
+				updateItem.Disable()
+			} else {
+				// When the server stops updating, version info will be pushed shortly after
+				// so we don't change the button here
+			}
+
+		case "info":
+			log.Printf("Info: %s", msg.Info)
+		default:
+			log.Printf("Unknown message type: %+v", msg)
 		}
-	}()
-
-	go func() {
-		for {
-			checkVersion()
-
-			time.Sleep(4 * time.Hour)
-		}
-	}()
-}
-
-func checkVersion() {
-	versionStatus, version := fetchVersionStatus()
-
-	if strings.HasPrefix(versionStatus, "Up to date") {
-		versionItem.SetTitle(version)
-		versionItem.Disable()
-		updateItem.SetTitle("Up to date")
-		updateItem.Disable()
-	} else if strings.HasPrefix(versionStatus, "Outdated") {
-		versionItem.SetTitle(version)
-		versionItem.Disable()
-		updateItem.SetTitle("Update")
-		updateItem.Enable()
-		log.Println("Version is outdated, starting update monitor...")
-		startUpdateMonitor()
-	} else {
-		versionItem.SetTitle("Version: Unknown")
-		versionItem.Disable()
-		updateItem.Disable()
 	}
 }
 
-func checkVersionAfterUpdate() {
-	versionStatus, version := fetchVersionStatus()
-
-	if strings.HasPrefix(versionStatus, "Up to date") {
-		versionItem.SetTitle(version)
-		versionItem.Disable()
-		updateItem.SetTitle("Up to date")
-		updateItem.Disable()
-	} else if strings.HasPrefix(versionStatus, "Outdated") {
-		versionItem.SetTitle(version)
-		versionItem.Disable()
-		updateItem.SetTitle("Update")
-		updateItem.Enable()
-	} else {
-		versionItem.SetTitle("Version: Unknown")
-		versionItem.Disable()
-		updateItem.Disable()
-	}
-}
-
-func fetchVersionStatus() (string, string) {
-	conn, err := net.Dial("tcp", "localhost:50505")
-	if err != nil {
-		log.Printf("Failed to connect to backend: %v", err)
-		return "Unknown", "Unknown"
-	}
-	defer conn.Close()
-
-	fmt.Fprintln(conn, "check-version")
-	reader := bufio.NewReader(conn)
-	response, err := reader.ReadString('\n')
-	if err != nil {
-		log.Printf("Failed to read response: %v", err)
-		return "Unknown", "Unknown"
-	}
-
-	response = strings.TrimSuffix(response, "\n")
-	parts := strings.Split(response, ": ")
-	if len(parts) < 2 {
-		return "Unknown", "Unknown"
-	}
-
-	parts = strings.Split(parts[1], ", ")
-	return parts[0], parts[1]
-}
-
-// startUpdateMonitor starts the update status monitoring if not already active
-func startUpdateMonitor() {
-	if isMonitoringUpdate {
-		log.Println("Update monitoring is already running.")
-		return
-	}
-
-	isMonitoringUpdate = true
-	sendCommand("update")
-	go monitorUpdateStatus()
-}
-
-// monitorUpdateStatus continuously fetches and updates the update status
-func monitorUpdateStatus() {
-	for isMonitoringUpdate {
-		updateStatus := fetchUpdateStatus()
-
-		// If the update status is "Disable", stop monitoring
-		if updateStatus == "Disable" {
-			log.Println("Update status is disabled. Stopping monitoring.")
-			isMonitoringUpdate = false
-			checkVersionAfterUpdate()
-		} else {
-			log.Printf("Current update status: %v", updateStatus)
-			// Update the icon or text based on the update status
-			updateItem.SetTitle("Updating...")
-			updateItem.Disable()
-		}
-
-		// Sleep for a short period before checking again
-		time.Sleep(5 * time.Second)
-	}
-
-	// Reset the flag after monitoring is done
-	isMonitoringUpdate = false
+func setDisconnectedUI() {
+	statusItem.SetTitle("Agent: Unknown")
+	statusItem.SetIcon(disabledIcon)
+	connectionItem.SetTitle("Connection: Unknown")
+	connectionItem.SetIcon(disabledIcon)
+	versionItem.SetTitle("v---")
+	versionItem.Disable()
+	updateItem.SetTitle("---")
+	updateItem.Disable()
 }
 
 // handleMenuActions listens for menu item clicks and performs actions
@@ -268,13 +246,16 @@ func handleMenuActions(quitItem *systray.MenuItem) {
 		select {
 		case <-pauseItem.ClickedCh:
 			log.Println("Pause clicked")
-			sendCommand("pause")
+			sendAction("pause")
 		case <-restartItem.ClickedCh:
 			log.Println("Restart clicked")
-			sendCommand("restart")
+			sendAction("restart")
 		case <-updateItem.ClickedCh:
 			log.Println("Update clicked")
-			startUpdateMonitor()
+			// Optimistically set UI; server will confirm via update messages
+			updateItem.SetTitle("Updating...")
+			updateItem.Disable()
+			sendAction("update")
 		case <-quitItem.ClickedCh:
 			log.Println("Quit clicked")
 			systray.Quit()
@@ -282,79 +263,17 @@ func handleMenuActions(quitItem *systray.MenuItem) {
 	}
 }
 
-// fetchStatus retrieves the agent status and connection state from the backend
-func fetchStatus() (string, string) {
-	conn, err := net.Dial("tcp", "localhost:50505") // Update the port if needed
-	if err != nil {
-		log.Printf("Failed to connect to backend: %v", err)
-		return "Unknown", "Unknown"
-	}
-	defer conn.Close()
-
-	// Request status
-	fmt.Fprintln(conn, "status")
-
-	// Use bufio.Reader to read the response (including newline characters)
-	reader := bufio.NewReader(conn)
-	response, err := reader.ReadString('\n') // Read until newline character
-	if err != nil {
-		log.Printf("Failed to read response: %v", err)
-		return "Unknown", "Unknown"
-	}
-
-	response = strings.TrimSuffix(response, "\n")
-
-	// Split the string by comma
-	parts := strings.Split(response, ", ")
-
-	// Extract the values
-	status := strings.Split(parts[0], ": ")[1]
-	connection := strings.Split(parts[1], ": ")[1]
-
-	return status, connection
-}
-
-// fetchUpdateStatus retrieves the update status from the backend
-func fetchUpdateStatus() string {
-	conn, err := net.Dial("tcp", "localhost:50505") // Update the port if needed
-	if err != nil {
-		log.Printf("Failed to connect to backend: %v", err)
-		return "Unknown"
-	}
-	defer conn.Close()
-
-	// Send "update" command to the server
-	fmt.Fprintln(conn, "update-status")
-
-	// Use bufio.Reader to read the response (including newline characters)
-	reader := bufio.NewReader(conn)
-	response, err := reader.ReadString('\n') // Read until newline character
-	if err != nil {
-		log.Printf("Failed to read response: %v", err)
-		return "Unknown"
-	}
-
-	// Trim the newline character
-	response = strings.TrimSuffix(response, "\n")
-
-	log.Printf("Update: %v", response)
-
-	// Extract the value of the update status
-	status := strings.Split(response, ": ")[1]
-	return status
-}
-
-// sendCommand sends a command (e.g., pause or restart) to the backend
-func sendCommand(command string) {
-	conn, err := net.Dial("tcp", "localhost:50505") // Update the port if needed
-	if err != nil {
-		log.Printf("Failed to connect to backend: %v", err)
+func sendAction(action string) {
+	wsConnMu.Lock()
+	c := wsConn
+	wsConnMu.Unlock()
+	if c == nil {
+		log.Printf("No WebSocket connection; cannot send action: %s", action)
 		return
 	}
-	defer conn.Close()
-
-	// Send command
-	fmt.Fprintln(conn, command)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = wsjson.Write(ctx, c, wsClientMessage{Action: action})
 }
 
 // getEmbeddedFile reads a file from the embedded file system
@@ -375,4 +294,10 @@ func getIconPath() string {
 // onExit is called when the application is terminated
 func onExit() {
 	log.Println("Frontend application stopped")
+	wsConnMu.Lock()
+	if wsConn != nil {
+		_ = wsConn.Close(websocket.StatusNormalClosure, "quit")
+	}
+	wsConn = nil
+	wsConnMu.Unlock()
 }

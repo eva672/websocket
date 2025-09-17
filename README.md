@@ -21,6 +21,58 @@
 
 - **Connection Health Validation:** Regular checks confirm each agent’s connection integrity, with clear indications for connection loss or re-establishment.
 
+## WebSocket Design
+
+- The server exposes a WebSocket endpoint at `ws://localhost:50505/ws`.
+- On connect, the server immediately pushes:
+  - `status` (agent status, connection),
+  - `version` (local vs online),
+  - `update` (update state).
+- The client tray app connects once and updates the tray UI immediately on each message. No polling is used.
+- Actions sent from client (pause, restart, update) are processed by the server and relevant state messages are pushed back.
+
+## Running
+
+- Server (foreground):
+```bash
+wazuh-agent-status         # or run from source: go run ./wazuh-agent-status
+```
+- Client tray:
+```bash
+wazuh-agent-status-client  # or run from source: go run ./wazuh-agent-status-client
+```
+
+### Demo (quick)
+- Start server.
+- Start client tray.
+- Stop/start Wazuh agent (e.g. `sudo /var/ossec/bin/wazuh-control stop|start`).
+- Observe tray items update immediately (Agent/Connection labels, icons). Optionally tail logs (paths below).
+
+> Manual verification: stopping/starting the Wazuh agent immediately updates the tray client without polling.
+
+## Logs
+
+- Server logs:
+  - Linux/macOS: `/var/log/wazuh-agent-status.log`
+  - Windows: `C:\ProgramData\wazuh\logs\wazuh-agent-status.log`
+- Client logs:
+  - Linux/macOS: `~/.wazuh/wazuh-agent-status-client.log`
+  - Windows: `%APPDATA%\wazuh\logs\wazuh-agent-status-client.log`
+
+## Development and Tests
+
+- Unit and integration tests for the WebSocket flow use the `test` build tag to stub OS-specific commands.
+- Run tests:
+```bash
+cd wazuh-agent-status && go test -tags=test -v ./...
+cd ../wazuh-agent-status-client && go test -tags=test -v ./...
+```
+
+- Optional helper to see messages in a terminal (without the tray):
+```bash
+cd scripts/ws_dump
+go run .
+```
 
 ## Installation from code
 

@@ -1,12 +1,12 @@
-//go:build windows
-// +build windows
+//go:build windows && !test
+// +build windows,!test
 
 package main
 
 import (
 	"fmt"
 	"log"
-	"net"
+	"net/http"
 	"os/exec"
 	"strings"
 	"time"
@@ -22,8 +22,7 @@ const (
 
 // Define the program structure for the service
 type program struct {
-	// Any fields you want to manage for your service, such as the listener
-	listener net.Listener
+	server *http.Server
 }
 
 // Start will be called when the service is started
@@ -37,31 +36,20 @@ func (p *program) Start(s service.Service) error {
 
 // The actual server logic in the background
 func (p *program) run() {
-	listener, err := net.Listen("tcp", ":50505")
-	if err != nil {
+	registerHTTPHandlers()
+	p.server = &http.Server{Addr: ":50505"}
+	log.Println("wazuh-agent-status server listening on port 50505 (WebSocket at /ws)")
+	if err := p.server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Fatalf("Failed to start server: %v", err)
 		return
-	}
-	p.listener = listener
-	defer listener.Close()
-	log.Println("wazuh-agent-status server listening on port 50505")
-
-	// Handle incoming connections
-	for {
-		conn, err := listener.Accept()
-		if err != nil {
-			log.Printf("Failed to accept connection: %v", err)
-			continue
-		}
-		go handleConnection(conn)
 	}
 }
 
 // Stop will be called when the service is stopped
 func (p *program) Stop(s service.Service) error {
 	log.Println("Stopping wazuh-agent-status server...")
-	if p.listener != nil {
-		p.listener.Close()
+	if p.server != nil {
+		_ = p.server.Close()
 	}
 	return nil
 }
@@ -169,7 +157,7 @@ func windowsMain() {
 		DisplayName: "Go Wazuh Service",
 		Description: "A Go application to manage Wazuh service.",
 	}
-	
+
 	// Create the program object
 	prg := &program{}
 

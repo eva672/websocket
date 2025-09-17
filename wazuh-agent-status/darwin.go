@@ -1,5 +1,5 @@
-//go:build darwin
-// +build darwin
+//go:build darwin && !test
+// +build darwin,!test
 
 package main
 

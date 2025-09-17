@@ -1,5 +1,5 @@
-//go:build linux
-// +build linux
+//go:build linux && !test
+// +build linux,!test
 
 package main
 
@@ -15,7 +15,6 @@ const (
 	sudoCommand      = "sudo"
 	wazuhControlPath = "/var/ossec/bin/wazuh-control"
 )
-
 
 // checkServiceStatus checks the status of Wazuh agent and its connection on Linux
 func checkServiceStatus() (string, string) {
